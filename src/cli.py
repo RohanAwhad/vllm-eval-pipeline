@@ -259,5 +259,189 @@ def sweep(
     console.print(f"\n[bold green]✓[/bold green] Sweep complete. Results saved to: {output_dir}")
 
 
+@app.command()
+def analyze(
+    results_dir: Path = typer.Option(..., help="Directory containing benchmark results"),
+    workload: str | None = typer.Option(None, help="Filter by workload type"),
+    objective: str = typer.Option(
+        "max_throughput",
+        help="Optimization objective (max_throughput | min_latency | balanced)",
+    ),
+    top_n: int = typer.Option(10, help="Number of top results to show"),
+    show_pareto: bool = typer.Option(False, help="Show Pareto frontier"),
+    group_by: str | None = typer.Option(None, help="Group results by parameter name"),
+) -> None:
+    """Analyze benchmark results and find optimal configurations."""
+    from src.analyzer import ResultAnalyzer
+
+    # Load results
+    try:
+        analyzer = ResultAnalyzer.from_directory(results_dir, workload=workload)
+    except Exception as e:
+        console.print(f"[bold red]Failed to load results:[/bold red] {e}")
+        raise typer.Exit(1)
+
+    if not analyzer.results:
+        console.print(f"[yellow]No results found in {results_dir}[/yellow]")
+        if workload:
+            console.print(f"[yellow]Workload filter: {workload}[/yellow]")
+        return
+
+    console.print(f"\n[bold blue]Loaded {len(analyzer.results)} results[/bold blue]")
+    if workload:
+        console.print(f"[dim]Workload: {workload}[/dim]")
+    console.print()
+
+    # Show comparison table
+    console.print(f"[bold blue]Top {top_n} Configurations ({objective})[/bold blue]\n")
+
+    try:
+        optimal = analyzer.find_optimal(objective)[:top_n]
+    except ValueError as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        raise typer.Exit(1)
+
+    if not optimal:
+        console.print("[yellow]No results with required metrics for this objective[/yellow]")
+        return
+
+    # Create comparison table
+    comp_table = Table(show_header=True)
+    comp_table.add_column("Rank", style="cyan", justify="right")
+    comp_table.add_column("TP Size", justify="right")
+    comp_table.add_column("Max Seqs", justify="right")
+    comp_table.add_column("GPU Mem", justify="right")
+    comp_table.add_column("Throughput\n(tok/s)", justify="right")
+    comp_table.add_column("Latency P95\n(ms)", justify="right")
+    comp_table.add_column("Cache Usage\n(%)", justify="right")
+
+    for rank, result in enumerate(optimal, 1):
+        comp_table.add_row(
+            str(rank),
+            str(result.config.tensor_parallel_size),
+            str(result.config.max_num_seqs),
+            f"{result.config.gpu_memory_utilization:.0%}",
+            f"{result.metrics.throughput_tps:.2f}" if result.metrics.throughput_tps else "N/A",
+            f"{result.metrics.latency_p95_ms:.2f}" if result.metrics.latency_p95_ms else "N/A",
+            (
+                f"{result.metrics.gpu_cache_usage_avg:.1f}"
+                if result.metrics.gpu_cache_usage_avg
+                else "N/A"
+            ),
+        )
+
+    console.print(comp_table)
+    console.print()
+
+    # Show Pareto frontier if requested
+    if show_pareto:
+        console.print("[bold blue]Pareto Frontier (Throughput vs Latency)[/bold blue]\n")
+        pareto_results = analyzer.pareto_frontier()
+
+        if not pareto_results:
+            console.print("[yellow]No Pareto-optimal results found[/yellow]")
+        else:
+            pareto_table = Table(show_header=True)
+            pareto_table.add_column("#", style="cyan", justify="right")
+            pareto_table.add_column("Throughput (tok/s)", justify="right")
+            pareto_table.add_column("Latency P95 (ms)", justify="right")
+            pareto_table.add_column("Config Hash", style="dim")
+
+            for idx, result in enumerate(pareto_results, 1):
+                pareto_table.add_row(
+                    str(idx),
+                    f"{result.metrics.throughput_tps:.2f}",
+                    f"{result.metrics.latency_p95_ms:.2f}",
+                    str(result.run_id)[:16],
+                )
+
+            console.print(pareto_table)
+            console.print(f"\n[green]Found {len(pareto_results)} Pareto-optimal configurations[/green]")
+        console.print()
+
+    # Show parameter aggregation if requested
+    if group_by:
+        console.print(f"[bold blue]Analysis by Parameter: {group_by}[/bold blue]\n")
+
+        try:
+            aggregated = analyzer.aggregate_by_parameter(group_by)
+        except AttributeError:
+            console.print(f"[bold red]Error:[/bold red] Parameter '{group_by}' not found")
+            console.print(
+                "[dim]Available parameters: tensor_parallel_size, max_num_seqs, "
+                "gpu_memory_utilization, enforce_eager, enable_chunked_prefill[/dim]"
+            )
+            raise typer.Exit(1)
+
+        if not aggregated:
+            console.print(f"[yellow]No results to aggregate by {group_by}[/yellow]")
+            return
+
+        agg_table = Table(show_header=True)
+        agg_table.add_column(group_by, style="cyan")
+        agg_table.add_column("Count", justify="right")
+        agg_table.add_column("Avg Throughput\n(tok/s)", justify="right")
+        agg_table.add_column("Avg Latency P95\n(ms)", justify="right")
+        agg_table.add_column("Avg Cache Usage\n(%)", justify="right")
+
+        for param_value, metrics in sorted(aggregated.items()):
+            agg_table.add_row(
+                param_value,
+                str(metrics["count"]),
+                f"{metrics['avg_throughput']:.2f}" if metrics["avg_throughput"] else "N/A",
+                f"{metrics['avg_latency_p95']:.2f}" if metrics["avg_latency_p95"] else "N/A",
+                (
+                    f"{metrics['avg_gpu_cache_usage']:.1f}"
+                    if metrics["avg_gpu_cache_usage"]
+                    else "N/A"
+                ),
+            )
+
+        console.print(agg_table)
+        console.print()
+
+
+@app.command()
+def dashboard(
+    output: Path = typer.Option("dashboard.json", help="Output JSON file path"),
+    model_name: str = typer.Option("vLLM Benchmark", help="Dashboard title prefix"),
+    datasource: str = typer.Option("Prometheus", help="Grafana datasource name"),
+) -> None:
+    """Generate a Grafana dashboard JSON file."""
+    from dashboards.generator import generate_vllm_benchmark_dashboard
+
+    console.print("\n[bold blue]Generating Grafana Dashboard[/bold blue]")
+    console.print(f"Title: {model_name} Benchmark Dashboard")
+    console.print(f"Datasource: {datasource}")
+    console.print()
+
+    try:
+        dashboard_json = generate_vllm_benchmark_dashboard(
+            model_name=model_name,
+            datasource=datasource,
+        )
+    except Exception as e:
+        console.print(f"[bold red]Failed to generate dashboard:[/bold red] {e}")
+        raise typer.Exit(1)
+
+    # Save to file
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with open(output, "w") as f:
+            import json
+
+            json.dump(dashboard_json, f, indent=2)
+    except Exception as e:
+        console.print(f"[bold red]Failed to save dashboard:[/bold red] {e}")
+        raise typer.Exit(1)
+
+    console.print(f"[bold green]✓[/bold green] Dashboard saved to: {output}")
+    console.print("\n[dim]Import this JSON file into Grafana:[/dim]")
+    console.print("[dim]1. Open Grafana UI[/dim]")
+    console.print("[dim]2. Navigate to Dashboards → Import[/dim]")
+    console.print("[dim]3. Upload the JSON file[/dim]")
+    console.print("[dim]4. Select your Prometheus datasource[/dim]")
+
+
 if __name__ == "__main__":
     app()
