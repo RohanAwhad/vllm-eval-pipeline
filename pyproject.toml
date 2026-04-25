@@ -40,5 +40,5 @@ strict = false
 warn_return_any = true
 
 [[tool.mypy.overrides]]
-module = ["typer", "rich.*", "numpy", "prometheus_client.*"]
+module = ["typer", "rich.*", "numpy", "prometheus_client.*", "yaml"]
 ignore_missing_imports = true

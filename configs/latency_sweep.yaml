@@ -1,0 +1,9 @@
+model: "Qwen/Qwen2.5-0.5B"
+workload: "latency"
+duration: 120
+warmup_duration: 30
+parameters:
+  tensor_parallel_size: [1, 2]
+  max_num_seqs: [32, 64]
+  enforce_eager: [true, false]
+  enable_chunked_prefill: [true, false]
