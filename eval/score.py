@@ -124,7 +124,7 @@ def eval_coverage() -> dict:
     """Measure test coverage"""
     try:
         result = subprocess.run(
-            ['python', '-m', 'pytest', '--cov=vllm_bench_factory', '--cov-report=term', '-q'],
+            ['python', '-m', 'pytest', '--cov=src', '--cov-report=term', '-q'],
             capture_output=True,
             text=True,
             timeout=120,
