@@ -1,0 +1,16 @@
+## E2E Verification
+- **Status:** PASS
+- **Start command:** `CUDA_VISIBLE_DEVICES=4,5,6,7 uv run python -m src.cli run --model Qwen/Qwen2.5-0.5B --workload throughput --duration 30 --warmup-duration 10 --tensor-parallel-size 1 --max-num-seqs 32 --enforce-eager --concurrency 8`
+- **What was tested:**
+  - CLI entrypoint (`python -m src.cli --help`) — all 4 commands shown
+  - Sweep dry-run (`python -m src.cli sweep --config configs/throughput_sweep.yaml --dry-run`) — 27 configs displayed correctly
+  - Dashboard generation (`python -m src.cli dashboard`) — valid Grafana JSON with 8 panels
+  - Full E2E benchmark run — server started on GPU 4, health check passed (42s), warmup request succeeded, 344 requests completed in 30s with 0 errors, 6 metric snapshots collected, results saved to JSON, server shut down cleanly
+- **Results:**
+  - Throughput: 39,489 tokens/sec
+  - Latency P50: 732ms, P95: 803ms, P99: 821ms
+  - TTFT P50: 7.45ms, P95: 8.25ms
+  - Result JSON matches project spec format exactly
+- **Issues found:**
+  - Original workload implementation created thousands of tasks (one every 0.01s), causing massive queue buildup and failures during drain. Fixed by rewriting to worker pool pattern — `concurrency` workers loop until duration expires. Fix committed.
+- **User input needed:** None. Project runs fully autonomously with available GPUs.
