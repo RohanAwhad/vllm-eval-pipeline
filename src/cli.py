@@ -32,6 +32,12 @@ def run(
     port: int = typer.Option(8000, help="Server port"),
     output_dir: str = typer.Option("results", help="Output directory for results"),
     json_logs: bool = typer.Option(False, help="Use JSON logging format"),
+    concurrency: int | None = typer.Option(
+        None, help="Override workload concurrency (throughput: 64, latency: 1, long-context: 2)"
+    ),
+    request_rate: int | None = typer.Option(
+        None, help="Override request rate for mixed workload (default: 10 req/s)"
+    ),
 ) -> None:
     """Run a benchmark with the specified configuration."""
     # Configure logging
@@ -70,7 +76,7 @@ def run(
 
     # Run benchmark
     console.print("[bold green]Starting benchmark...[/bold green]")
-    runner = BenchmarkRunner()
+    runner = BenchmarkRunner(concurrency=concurrency, request_rate=request_rate)
 
     try:
         result = asyncio.run(runner.run(config))
@@ -92,6 +98,10 @@ def run(
         results_table.add_row("Latency P95", f"{result.metrics.latency_p95_ms:.2f} ms")
     if result.metrics.latency_p99_ms is not None:
         results_table.add_row("Latency P99", f"{result.metrics.latency_p99_ms:.2f} ms")
+    if result.metrics.ttft_p50_ms is not None:
+        results_table.add_row("TTFT P50", f"{result.metrics.ttft_p50_ms:.2f} ms")
+    if result.metrics.ttft_p95_ms is not None:
+        results_table.add_row("TTFT P95", f"{result.metrics.ttft_p95_ms:.2f} ms")
     if result.metrics.gpu_cache_usage_avg is not None:
         results_table.add_row(
             "GPU Cache Usage", f"{result.metrics.gpu_cache_usage_avg:.1f}%"
