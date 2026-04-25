@@ -1,0 +1,31 @@
+[project]
+name = "vllm-bench"
+version = "0.1.0"
+description = "Automated vLLM benchmark pipeline with Prometheus metrics"
+requires-python = ">=3.11"
+dependencies = [
+    "vllm",
+    "prometheus-client",
+    "httpx",
+    "typer",
+    "pydantic>=2.0",
+    "pyyaml",
+    "rich",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+
+[project.scripts]
+vllm-bench = "src.cli:app"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_return_any = true

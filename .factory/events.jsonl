@@ -1,0 +1,3 @@
+{"type": "detect", "timestamp": "2026-04-25T16:19:12.149426+00:00", "project": "vllm-bench-factory", "agent": null, "data": {"state": "no_factory"}}
+{"type": "discover.started", "timestamp": "2026-04-25T16:19:16.326391+00:00", "project": "vllm-bench-factory", "agent": null, "data": {"path": "/home/lab/rawhad/vllm-bench-factory"}}
+{"type": "discover.completed", "timestamp": "2026-04-25T16:19:16.327827+00:00", "project": "vllm-bench-factory", "agent": null, "data": {"language": "unknown", "framework": null, "dimensions": ["syntax_check", "observability"]}}
