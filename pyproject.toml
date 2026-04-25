@@ -13,10 +13,6 @@ dependencies = [
     "rich",
     "structlog",
     "numpy",
-]
-
-[project.optional-dependencies]
-dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
@@ -24,6 +20,9 @@ dev = [
     "pytest-cov",
     "pytest-httpx",
 ]
+
+[project.optional-dependencies]
+dev = []
 
 [project.scripts]
 vllm-bench = "src.cli:app"

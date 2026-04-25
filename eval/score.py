@@ -19,7 +19,7 @@ def eval_tests() -> dict:
     """Run test suite: python -m pytest -v"""
     try:
         result = subprocess.run(
-            ['python', '-m', 'pytest', '-v'],
+            [sys.executable, '-m', 'pytest', '-v'],
             capture_output=True,
             text=True,
             timeout=120,
@@ -54,7 +54,7 @@ def eval_lint() -> dict:
     """Run linter: python -m ruff check ."""
     try:
         result = subprocess.run(
-            ['python', '-m', 'ruff', 'check', '.'],
+            [sys.executable, '-m', 'ruff', 'check', '.'],
             capture_output=True,
             text=True,
             timeout=120,
@@ -89,7 +89,7 @@ def eval_type_check() -> dict:
     """Run type checker: python -m mypy src/"""
     try:
         result = subprocess.run(
-            ['python', '-m', 'mypy', 'src/'],
+            [sys.executable, '-m', 'mypy', 'src/'],
             capture_output=True,
             text=True,
             timeout=120,
@@ -124,7 +124,7 @@ def eval_coverage() -> dict:
     """Measure test coverage"""
     try:
         result = subprocess.run(
-            ['python', '-m', 'pytest', '--cov=src', '--cov-report=term', '-q'],
+            [sys.executable, '-m', 'pytest', '--cov=src', '--cov-report=term', '-q'],
             capture_output=True,
             text=True,
             timeout=120,
