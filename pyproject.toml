@@ -1,0 +1,43 @@
+[project]
+name = "vllm-bench"
+version = "0.1.0"
+description = "Automated vLLM benchmark pipeline with Prometheus metrics"
+requires-python = ">=3.11"
+dependencies = [
+    "vllm",
+    "prometheus-client",
+    "httpx",
+    "typer",
+    "pydantic>=2.0",
+    "pyyaml",
+    "rich",
+    "structlog",
+    "numpy",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "mypy",
+    "pytest-cov",
+    "pytest-httpx",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+vllm-bench = "src.cli:app"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_return_any = true
+
+[[tool.mypy.overrides]]
+module = ["typer", "rich.*", "numpy", "prometheus_client.*", "yaml"]
+ignore_missing_imports = true

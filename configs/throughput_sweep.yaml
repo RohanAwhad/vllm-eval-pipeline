@@ -1,0 +1,8 @@
+model: "Qwen/Qwen2.5-0.5B"
+workload: "throughput"
+duration: 300
+warmup_duration: 60
+parameters:
+  tensor_parallel_size: [1, 2, 4]
+  max_num_seqs: [32, 64, 128]
+  gpu_memory_utilization: [0.85, 0.90, 0.95]
