@@ -134,14 +134,8 @@ class ThroughputWorkload:
     ) -> WorkloadResult:
         """Execute high-concurrency throughput workload.
 
-        Args:
-            client: Async HTTP client.
-            base_url: Server base URL.
-            model: Model identifier.
-            duration: Duration in seconds.
-
-        Returns:
-            WorkloadResult with collected metrics.
+        Uses a worker pool: `concurrency` workers each loop sending requests
+        until the duration expires. No task queue buildup.
         """
         logger.info(
             "workload_started",
@@ -154,18 +148,14 @@ class ThroughputWorkload:
         ttfts: list[float] = []
         tokens: list[int] = []
         errors = 0
-        semaphore = asyncio.Semaphore(self.concurrency)
+        lock = asyncio.Lock()
 
-        start_time = time.time()
-        end_time = start_time + duration
+        end_time = time.time() + duration
 
-        async def send_request() -> None:
-            """Send a single request and record metrics."""
+        async def worker() -> None:
             nonlocal errors
-            async with semaphore:
-                # Generate random prompt (50-200 words ≈ 70-280 tokens at ~1.4 tokens/word)
+            while time.time() < end_time:
                 prompt = generate_random_prompt(50, 200)
-
                 request_start = time.time()
                 try:
                     response = await client.post(
@@ -181,41 +171,26 @@ class ThroughputWorkload:
                     response.raise_for_status()
                     request_end = time.time()
 
-                    # Parse response
                     data = response.json()
                     latency_ms = (request_end - request_start) * 1000
-
-                    # Extract metrics
                     usage = data.get("usage", {})
                     completion_tokens = usage.get("completion_tokens", 0)
 
-                    latencies.append(latency_ms)
-                    tokens.append(completion_tokens)
-
-                    # TTFT is not directly available in completions API
-                    # For now, we'll estimate it as latency / num_tokens * first_token
-                    # In a real scenario, we'd use streaming API for accurate TTFT
-                    if completion_tokens > 0:
-                        estimated_ttft = latency_ms / completion_tokens
-                        ttfts.append(estimated_ttft)
-                    else:
-                        ttfts.append(latency_ms)
+                    async with lock:
+                        latencies.append(latency_ms)
+                        tokens.append(completion_tokens)
+                        if completion_tokens > 0:
+                            ttfts.append(latency_ms / completion_tokens)
+                        else:
+                            ttfts.append(latency_ms)
 
                 except Exception as e:
-                    errors += 1
+                    async with lock:
+                        errors += 1
                     logger.debug("request_failed", error=str(e))
 
-        # Launch requests continuously until duration expires
-        tasks = []
-        while time.time() < end_time:
-            task = asyncio.create_task(send_request())
-            tasks.append(task)
-
-            # Small sleep to prevent tight loop
-            await asyncio.sleep(0.01)
-
-        # Wait for all tasks to complete
-        await asyncio.gather(*tasks, return_exceptions=True)
+        workers = [asyncio.create_task(worker()) for _ in range(self.concurrency)]
+        await asyncio.gather(*workers, return_exceptions=True)
 
         result = WorkloadResult(
             request_count=len(latencies) + errors,
@@ -262,14 +237,7 @@ class LatencyWorkload:
     ) -> WorkloadResult:
         """Execute low-concurrency latency workload.
 
-        Args:
-            client: Async HTTP client.
-            base_url: Server base URL.
-            model: Model identifier.
-            duration: Duration in seconds.
-
-        Returns:
-            WorkloadResult with collected metrics.
+        Uses a worker pool with low concurrency for accurate timing.
         """
         logger.info(
             "workload_started",
@@ -282,18 +250,14 @@ class LatencyWorkload:
         ttfts: list[float] = []
         tokens: list[int] = []
         errors = 0
-        semaphore = asyncio.Semaphore(self.concurrency)
+        lock = asyncio.Lock()
 
-        start_time = time.time()
-        end_time = start_time + duration
+        end_time = time.time() + duration
 
-        async def send_request() -> None:
-            """Send a single request and record metrics."""
+        async def worker() -> None:
             nonlocal errors
-            async with semaphore:
-                # Generate shorter prompts for latency testing (20-50 words)
+            while time.time() < end_time:
                 prompt = generate_random_prompt(20, 50)
-
                 request_start = time.time()
                 try:
                     response = await client.post(
@@ -309,39 +273,26 @@ class LatencyWorkload:
                     response.raise_for_status()
                     request_end = time.time()
 
-                    # Parse response
                     data = response.json()
                     latency_ms = (request_end - request_start) * 1000
-
-                    # Extract metrics
                     usage = data.get("usage", {})
                     completion_tokens = usage.get("completion_tokens", 0)
 
-                    latencies.append(latency_ms)
-                    tokens.append(completion_tokens)
-
-                    # Estimate TTFT
-                    if completion_tokens > 0:
-                        estimated_ttft = latency_ms / completion_tokens
-                        ttfts.append(estimated_ttft)
-                    else:
-                        ttfts.append(latency_ms)
+                    async with lock:
+                        latencies.append(latency_ms)
+                        tokens.append(completion_tokens)
+                        if completion_tokens > 0:
+                            ttfts.append(latency_ms / completion_tokens)
+                        else:
+                            ttfts.append(latency_ms)
 
                 except Exception as e:
-                    errors += 1
+                    async with lock:
+                        errors += 1
                     logger.debug("request_failed", error=str(e))
 
-        # Launch requests sequentially or with low concurrency
-        tasks = []
-        while time.time() < end_time:
-            task = asyncio.create_task(send_request())
-            tasks.append(task)
-
-            # Wait a bit between requests for sequential behavior
-            await asyncio.sleep(0.1)
-
-        # Wait for all tasks to complete
-        await asyncio.gather(*tasks, return_exceptions=True)
+        workers = [asyncio.create_task(worker()) for _ in range(self.concurrency)]
+        await asyncio.gather(*workers, return_exceptions=True)
 
         result = WorkloadResult(
             request_count=len(latencies) + errors,
@@ -388,14 +339,8 @@ class MixedWorkload:
     ) -> WorkloadResult:
         """Execute mixed workload with Poisson arrival pattern.
 
-        Args:
-            client: Async HTTP client.
-            base_url: Server base URL.
-            model: Model identifier.
-            duration: Duration in seconds.
-
-        Returns:
-            WorkloadResult with collected metrics.
+        Fires requests at the target rate with exponential inter-arrival times.
+        A semaphore caps in-flight requests to prevent unbounded buildup.
         """
         logger.info(
             "workload_started",
@@ -408,75 +353,63 @@ class MixedWorkload:
         ttfts: list[float] = []
         tokens: list[int] = []
         errors = 0
+        lock = asyncio.Lock()
+        semaphore = asyncio.Semaphore(self.request_rate * 4)
 
-        start_time = time.time()
-        end_time = start_time + duration
+        end_time = time.time() + duration
 
         async def send_request(prompt_length: tuple[int, int], max_tokens: int) -> None:
-            """Send a single request with specified parameters."""
             nonlocal errors
-            prompt = generate_random_prompt(*prompt_length)
+            async with semaphore:
+                prompt = generate_random_prompt(*prompt_length)
+                request_start = time.time()
+                try:
+                    response = await client.post(
+                        f"{base_url}/v1/completions",
+                        json={
+                            "model": model,
+                            "prompt": prompt,
+                            "max_tokens": max_tokens,
+                            "temperature": 0.8,
+                        },
+                        timeout=60.0,
+                    )
+                    response.raise_for_status()
+                    request_end = time.time()
 
-            request_start = time.time()
-            try:
-                response = await client.post(
-                    f"{base_url}/v1/completions",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "max_tokens": max_tokens,
-                        "temperature": 0.8,
-                    },
-                    timeout=60.0,
-                )
-                response.raise_for_status()
-                request_end = time.time()
+                    data = response.json()
+                    latency_ms = (request_end - request_start) * 1000
+                    usage = data.get("usage", {})
+                    completion_tokens = usage.get("completion_tokens", 0)
 
-                # Parse response
-                data = response.json()
-                latency_ms = (request_end - request_start) * 1000
+                    async with lock:
+                        latencies.append(latency_ms)
+                        tokens.append(completion_tokens)
+                        if completion_tokens > 0:
+                            ttfts.append(latency_ms / completion_tokens)
+                        else:
+                            ttfts.append(latency_ms)
 
-                # Extract metrics
-                usage = data.get("usage", {})
-                completion_tokens = usage.get("completion_tokens", 0)
+                except Exception as e:
+                    async with lock:
+                        errors += 1
+                    logger.debug("request_failed", error=str(e))
 
-                latencies.append(latency_ms)
-                tokens.append(completion_tokens)
-
-                # Estimate TTFT
-                if completion_tokens > 0:
-                    estimated_ttft = latency_ms / completion_tokens
-                    ttfts.append(estimated_ttft)
-                else:
-                    ttfts.append(latency_ms)
-
-            except Exception as e:
-                errors += 1
-                logger.debug("request_failed", error=str(e))
-
-        # Generate requests with Poisson arrival pattern
-        tasks = []
+        tasks: list[asyncio.Task] = []
         avg_inter_arrival = 1.0 / self.request_rate
 
         while time.time() < end_time:
-            # Mix of short and long prompts
             if random.random() < 0.5:
-                # Short prompt
                 prompt_length = (20, 50)
                 max_tokens = 50
             else:
-                # Long prompt
                 prompt_length = (100, 300)
                 max_tokens = 150
 
-            task = asyncio.create_task(send_request(prompt_length, max_tokens))
-            tasks.append(task)
-
-            # Poisson arrival: exponentially distributed inter-arrival times
+            tasks.append(asyncio.create_task(send_request(prompt_length, max_tokens)))
             inter_arrival = random.expovariate(1.0 / avg_inter_arrival)
             await asyncio.sleep(inter_arrival)
 
-        # Wait for all tasks to complete
         await asyncio.gather(*tasks, return_exceptions=True)
 
         result = WorkloadResult(
@@ -527,14 +460,7 @@ class LongContextWorkload:
     ) -> WorkloadResult:
         """Execute long-context workload.
 
-        Args:
-            client: Async HTTP client.
-            base_url: Server base URL.
-            model: Model identifier.
-            duration: Duration in seconds.
-
-        Returns:
-            WorkloadResult with collected metrics.
+        Uses a worker pool with low concurrency to test KV cache under pressure.
         """
         logger.info(
             "workload_started",
@@ -548,18 +474,14 @@ class LongContextWorkload:
         ttfts: list[float] = []
         tokens: list[int] = []
         errors = 0
-        semaphore = asyncio.Semaphore(self.concurrency)
+        lock = asyncio.Lock()
 
-        start_time = time.time()
-        end_time = start_time + duration
+        end_time = time.time() + duration
 
-        async def send_request() -> None:
-            """Send a single long-context request."""
+        async def worker() -> None:
             nonlocal errors
-            async with semaphore:
-                # Generate long prompt
+            while time.time() < end_time:
                 prompt = generate_random_prompt(*self.prompt_length)
-
                 request_start = time.time()
                 try:
                     response = await client.post(
@@ -570,44 +492,31 @@ class LongContextWorkload:
                             "max_tokens": 200,
                             "temperature": 0.8,
                         },
-                        timeout=120.0,  # Longer timeout for long contexts
+                        timeout=120.0,
                     )
                     response.raise_for_status()
                     request_end = time.time()
 
-                    # Parse response
                     data = response.json()
                     latency_ms = (request_end - request_start) * 1000
-
-                    # Extract metrics
                     usage = data.get("usage", {})
                     completion_tokens = usage.get("completion_tokens", 0)
 
-                    latencies.append(latency_ms)
-                    tokens.append(completion_tokens)
-
-                    # Estimate TTFT
-                    if completion_tokens > 0:
-                        estimated_ttft = latency_ms / completion_tokens
-                        ttfts.append(estimated_ttft)
-                    else:
-                        ttfts.append(latency_ms)
+                    async with lock:
+                        latencies.append(latency_ms)
+                        tokens.append(completion_tokens)
+                        if completion_tokens > 0:
+                            ttfts.append(latency_ms / completion_tokens)
+                        else:
+                            ttfts.append(latency_ms)
 
                 except Exception as e:
-                    errors += 1
+                    async with lock:
+                        errors += 1
                     logger.debug("request_failed", error=str(e))
 
-        # Launch requests with controlled concurrency
-        tasks = []
-        while time.time() < end_time:
-            task = asyncio.create_task(send_request())
-            tasks.append(task)
-
-            # Slower request rate for long contexts
-            await asyncio.sleep(0.5)
-
-        # Wait for all tasks to complete
-        await asyncio.gather(*tasks, return_exceptions=True)
+        workers = [asyncio.create_task(worker()) for _ in range(self.concurrency)]
+        await asyncio.gather(*workers, return_exceptions=True)
 
         result = WorkloadResult(
             request_count=len(latencies) + errors,
