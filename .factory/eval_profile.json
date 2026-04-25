@@ -2,25 +2,52 @@
   "project_type": "unknown",
   "dimensions": [
     {
-      "name": "syntax_check",
-      "command": "true",
-      "weight": 0.8333333333333334,
+      "name": "tests",
+      "command": "python -m pytest -v",
+      "weight": 0.4166666666666667,
       "parser": "exit_code",
       "regex_pattern": null,
-      "description": "Verify code has no syntax errors",
-      "source": "fallback"
+      "description": "Run test suite: python -m pytest -v",
+      "source": "discovered"
+    },
+    {
+      "name": "lint",
+      "command": "python -m ruff check .",
+      "weight": 0.25,
+      "parser": "exit_code",
+      "regex_pattern": null,
+      "description": "Run linter: python -m ruff check .",
+      "source": "discovered"
+    },
+    {
+      "name": "type_check",
+      "command": "python -m mypy src/",
+      "weight": 0.125,
+      "parser": "exit_code",
+      "regex_pattern": null,
+      "description": "Run type checker: python -m mypy src/",
+      "source": "researched"
+    },
+    {
+      "name": "coverage",
+      "command": "python -m pytest --cov=vllm_bench_factory --cov-report=term -q",
+      "weight": 0.125,
+      "parser": "exit_code",
+      "regex_pattern": null,
+      "description": "Measure test coverage",
+      "source": "researched"
     },
     {
       "name": "observability",
       "command": "(inline)",
-      "weight": 0.16666666666666669,
+      "weight": 0.08333333333333334,
       "parser": "json",
       "regex_pattern": null,
       "description": "Analyze logging coverage, structured logging, and request tracing",
       "source": "researched"
     }
   ],
-  "tier": "fallback",
-  "confidence": 0.2,
-  "human_reviewed": false
+  "tier": "discovered",
+  "confidence": 0.8,
+  "human_reviewed": true
 }
