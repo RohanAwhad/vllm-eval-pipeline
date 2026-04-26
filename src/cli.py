@@ -35,11 +35,27 @@ def run(
     port: int = typer.Option(8000, help="Server port"),
     output_dir: str = typer.Option("results", help="Output directory for results"),
     json_logs: bool = typer.Option(False, help="Use JSON logging format"),
-    concurrency: int | None = typer.Option(
-        None, help="Override workload concurrency (throughput: 64, latency: 1, long-context: 2)"
+    profile: str | None = typer.Option(
+        None,
+        help="Override GuideLLM profile "
+        "(sweep, throughput, synchronous, poisson, concurrent, constant)",
     ),
-    request_rate: int | None = typer.Option(
-        None, help="Override request rate for mixed workload (default: 10 req/s)"
+    data: str | None = typer.Option(
+        None, help="Data config (e.g. 'prompt_tokens=256,output_tokens=128')"
+    ),
+    detect_saturation: bool = typer.Option(
+        True,
+        "--detect-saturation/--no-detect-saturation",
+        help="Enable oversaturation detection",
+    ),
+    rate: list[float] | None = typer.Option(
+        None, help="Rate values for GuideLLM profile"
+    ),
+    output_formats: str = typer.Option(
+        "json", help="GuideLLM output formats, comma-separated (json,csv,html)"
+    ),
+    guidellm_output_dir: str | None = typer.Option(
+        None, help="Directory for GuideLLM native output"
     ),
 ) -> None:
     """Run a benchmark with the specified configuration."""
@@ -62,6 +78,12 @@ def run(
         duration=duration,
         warmup_duration=warmup_duration,
         port=port,
+        profile=profile,
+        data=data,
+        detect_saturation=detect_saturation,
+        rate=rate if rate is not None else None,
+        output_formats=output_formats.split(",") if output_formats else ["json"],
+        guidellm_output_dir=guidellm_output_dir,
     )
 
     # Display configuration
@@ -74,12 +96,17 @@ def run(
     table.add_row("Tensor Parallel", str(tensor_parallel_size))
     table.add_row("Max Sequences", str(max_num_seqs))
     table.add_row("GPU Memory", f"{gpu_memory_utilization:.0%}")
+    if profile:
+        table.add_row("Profile Override", profile)
+    if data:
+        table.add_row("Data Config", data)
+    table.add_row("Detect Saturation", "Yes" if detect_saturation else "No")
     console.print(table)
     console.print()
 
     # Run benchmark
     console.print("[bold green]Starting benchmark...[/bold green]")
-    runner = BenchmarkRunner(concurrency=concurrency, request_rate=request_rate)
+    runner = BenchmarkRunner()
 
     try:
         result = asyncio.run(runner.run(config))
@@ -105,10 +132,24 @@ def run(
         results_table.add_row("TTFT P50", f"{result.metrics.ttft_p50_ms:.2f} ms")
     if result.metrics.ttft_p95_ms is not None:
         results_table.add_row("TTFT P95", f"{result.metrics.ttft_p95_ms:.2f} ms")
+    if result.metrics.itl_p50_ms is not None:
+        results_table.add_row("ITL P50", f"{result.metrics.itl_p50_ms:.2f} ms")
+    if result.metrics.itl_p95_ms is not None:
+        results_table.add_row("ITL P95", f"{result.metrics.itl_p95_ms:.2f} ms")
+    if result.metrics.itl_p99_ms is not None:
+        results_table.add_row("ITL P99", f"{result.metrics.itl_p99_ms:.2f} ms")
+    if result.metrics.ttft_p99_ms is not None:
+        results_table.add_row("TTFT P99", f"{result.metrics.ttft_p99_ms:.2f} ms")
     if result.metrics.gpu_cache_usage_avg is not None:
         results_table.add_row(
             "GPU Cache Usage", f"{result.metrics.gpu_cache_usage_avg:.1f}%"
         )
+    if result.metrics.request_concurrency is not None:
+        results_table.add_row("Concurrency", f"{result.metrics.request_concurrency:.1f}")
+    if result.metrics.total_requests is not None:
+        results_table.add_row("Total Requests", str(result.metrics.total_requests))
+    if result.metrics.total_errors is not None:
+        results_table.add_row("Total Errors", str(result.metrics.total_errors))
 
     console.print(results_table)
 

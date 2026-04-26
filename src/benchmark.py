@@ -1,149 +1,136 @@
-"""vLLM Benchmark Runner — core orchestration module."""
+"""vLLM Benchmark Runner — GuideLLM-based orchestration."""
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-import httpx
 import numpy as np
+from guidellm.benchmark import (
+    BenchmarkGenerativeTextArgs,
+    GenerativeBenchmarksReport,
+    benchmark_generative_text,
+)
 
 from src.config import BenchmarkConfig, ServerConfig
 from src.logging import get_logger
 from src.metrics import MetricsCollector
 from src.results import BenchmarkMetrics, BenchmarkResult, ResultStore
 from src.server import VLLMServer
-from src.sweep import SweepConfig, ParameterSweep
-from src.workloads import (
-    LatencyWorkload,
-    LongContextWorkload,
-    MixedWorkload,
-    ThroughputWorkload,
-    WorkloadProfile,
-)
+from src.sweep import ParameterSweep, SweepConfig
+from src.workloads import WorkloadConfig, get_workload_config
 
 logger = get_logger(__name__)
 
 
 class BenchmarkRunner:
-    """Orchestrates benchmark runs across workload profiles."""
+    """Orchestrates benchmark runs using GuideLLM as the load generator."""
 
-    def __init__(
-        self,
-        concurrency: int | None = None,
-        request_rate: int | None = None,
-    ):
-        """Initialize benchmark runner.
+    def _select_best_benchmark(self, report: GenerativeBenchmarksReport) -> Any:
+        """Pick the single best benchmark from a GuideLLM report."""
+        if not report.benchmarks:
+            return None
 
-        Args:
-            concurrency: Override default concurrency for workloads.
-            request_rate: Override default request rate for mixed workload.
-        """
-        self.concurrency = concurrency
-        self.request_rate = request_rate
+        if len(report.benchmarks) == 1:
+            return report.benchmarks[0]
 
-    def _create_workload(self, name: str) -> WorkloadProfile:
-        """Create workload profile by name.
+        # For sweep / multi-benchmark runs, pick highest output throughput
+        best = None
+        best_tps = -1.0
+        for bench in report.benchmarks:
+            tps = getattr(
+                getattr(
+                    getattr(bench.metrics, "output_tokens_per_second", None),
+                    "successful",
+                    None,
+                ),
+                "mean",
+                None,
+            )
+            if tps is not None and float(tps) > best_tps:
+                best_tps = float(tps)
+                best = bench
 
-        Args:
-            name: Workload profile name.
-
-        Returns:
-            WorkloadProfile instance.
-
-        Raises:
-            ValueError: If workload name is unknown.
-        """
-        if name == "throughput":
-            concurrency = self.concurrency if self.concurrency is not None else 64
-            return ThroughputWorkload(concurrency=concurrency)
-        elif name == "latency":
-            concurrency = self.concurrency if self.concurrency is not None else 1
-            return LatencyWorkload(concurrency=concurrency)
-        elif name == "mixed":
-            request_rate = self.request_rate if self.request_rate is not None else 10
-            return MixedWorkload(request_rate=request_rate)
-        elif name == "long-context":
-            concurrency = self.concurrency if self.concurrency is not None else 2
-            return LongContextWorkload(concurrency=concurrency)
-        else:
-            raise ValueError(f"Unknown workload: {name}")
+        return best or report.benchmarks[-1]
 
     async def run(self, config: BenchmarkConfig) -> BenchmarkResult:
-        """Run a complete benchmark with the given configuration.
+        """Run a complete benchmark with GuideLLM driving the workload."""
+        wl = get_workload_config(config.workload)
 
-        This method orchestrates the full benchmark lifecycle:
-        1. Start vLLM server with specified config
-        2. Run warmup phase
-        3. Collect metrics during measurement phase
-        4. Aggregate metrics
-        5. Cleanup and return results
+        effective_profile = config.profile or wl.profile
+        effective_data = config.data or wl.data
+        effective_rate = config.rate if config.rate is not None else wl.rate
+        detect_saturation = config.detect_saturation and wl.detect_saturation
 
-        Args:
-            config: Benchmark configuration.
-
-        Returns:
-            BenchmarkResult with collected metrics.
-        """
         logger.info(
             "benchmark_started",
             model=config.model,
             workload=config.workload,
+            profile=effective_profile,
             duration=config.duration,
         )
 
-        # Initialize metrics collector
+        output_dir = config.guidellm_output_dir or tempfile.mkdtemp(prefix="guidellm_")
+
+        args = BenchmarkGenerativeTextArgs(
+            backend_kwargs={"target": f"http://localhost:{config.port}", "model": config.model},
+            data=[effective_data],
+            profile=effective_profile,
+            max_seconds=config.duration,
+            rate=effective_rate,
+            warmup=config.warmup_duration,
+            outputs=config.output_formats,
+            output_dir=output_dir,
+            over_saturation={"enabled": True} if detect_saturation else None,
+        )
+
         collector = MetricsCollector(f"http://localhost:{config.port}")
 
         try:
             async with VLLMServer(config.server, config.model, config.port):
-                # Warmup phase
-                logger.info("warmup_phase_started", duration=config.warmup_duration)
-                await asyncio.sleep(config.warmup_duration)
-                logger.info("warmup_phase_completed")
+                logger.info("guidellm_benchmark_starting", profile=effective_profile)
 
-                # Measurement phase with workload execution
-                logger.info("measurement_phase_started", duration=config.duration)
-                start_time = asyncio.get_event_loop().time()
+                # Estimate how long metrics collection should run
+                estimated_duration = config.duration * (10 if effective_profile == "sweep" else 1)
+                total_collection_time = estimated_duration + config.warmup_duration
 
-                # Create workload and execute in parallel with metrics collection
-                workload = self._create_workload(config.workload)
-                async with httpx.AsyncClient() as client:
-                    # Run workload and metrics collection concurrently
-                    workload_task = asyncio.create_task(
-                        workload.run(
-                            client=client,
-                            base_url=f"http://localhost:{config.port}",
-                            model=config.model,
-                            duration=config.duration,
-                        )
-                    )
-                    metrics_task = asyncio.create_task(
-                        collector.collect_over_time(duration=config.duration, interval=5)
-                    )
-
-                    # Wait for both to complete
-                    workload_result, snapshots = await asyncio.gather(
-                        workload_task, metrics_task
-                    )
-
-                end_time = asyncio.get_event_loop().time()
-                actual_duration = end_time - start_time
-                logger.info(
-                    "measurement_phase_completed",
-                    snapshots=len(snapshots),
-                    requests=workload_result.request_count,
-                    errors=workload_result.errors,
+                guidellm_task = asyncio.create_task(benchmark_generative_text(args=args))
+                metrics_task = asyncio.create_task(
+                    collector.collect_over_time(duration=total_collection_time, interval=5)
                 )
 
-                # Aggregate metrics from both Prometheus and workload
-                metrics = self._aggregate_metrics(snapshots, workload_result)
+                (report, output_results), snapshots = await asyncio.gather(
+                    guidellm_task, metrics_task
+                )
+
+                logger.info(
+                    "guidellm_benchmark_completed",
+                    num_benchmarks=len(report.benchmarks) if report.benchmarks else 0,
+                    num_snapshots=len(snapshots),
+                )
 
         except Exception as e:
             logger.error("benchmark_failed", error=str(e))
             raise
 
-        # Create result
+        # Average server-side Prometheus metrics across all snapshots
+        avg_server_metrics = self._average_server_metrics(snapshots)
+
+        # Extract the best benchmark from the report
+        best = self._select_best_benchmark(report)
+        if best is not None:
+            metrics = BenchmarkMetrics.from_guidellm_metrics(best.metrics, avg_server_metrics)
+            actual_duration = float(best.duration) if best.duration else float(config.duration)
+        else:
+            logger.warning("no_benchmarks_in_report")
+            metrics = BenchmarkMetrics()
+            actual_duration = float(config.duration)
+
+        # Persist the native GuideLLM report alongside our result
+        self._save_guidellm_report(report, output_dir)
+
         result = BenchmarkResult(
             model=config.model,
             config=config.server,
@@ -160,65 +147,6 @@ class BenchmarkRunner:
 
         return result
 
-    def _aggregate_metrics(
-        self, snapshots: list[dict[str, float]], workload_result
-    ) -> BenchmarkMetrics:
-        """Aggregate metrics from collected snapshots and workload results.
-
-        Args:
-            snapshots: List of metric snapshots collected over time.
-            workload_result: WorkloadResult with per-request metrics.
-
-        Returns:
-            Aggregated BenchmarkMetrics.
-        """
-        metrics = BenchmarkMetrics()
-
-        # Aggregate Prometheus metrics
-        if snapshots:
-            throughput_samples = []
-            cache_usage_samples = []
-
-            for snapshot in snapshots:
-                # Look for common vLLM metric names
-                if "vllm:avg_generation_throughput_toks_per_s" in snapshot:
-                    throughput_samples.append(
-                        snapshot["vllm:avg_generation_throughput_toks_per_s"]
-                    )
-                if "vllm:gpu_cache_usage_perc" in snapshot:
-                    cache_usage_samples.append(snapshot["vllm:gpu_cache_usage_perc"])
-
-            if throughput_samples:
-                metrics.throughput_tps = float(np.mean(throughput_samples))
-
-            if cache_usage_samples:
-                metrics.gpu_cache_usage_avg = float(np.mean(cache_usage_samples))
-
-        # Aggregate per-request latency metrics from workload
-        if workload_result.latencies_ms:
-            latencies = np.array(workload_result.latencies_ms)
-            metrics.latency_p50_ms = float(np.percentile(latencies, 50))
-            metrics.latency_p95_ms = float(np.percentile(latencies, 95))
-            metrics.latency_p99_ms = float(np.percentile(latencies, 99))
-
-        # Aggregate TTFT metrics
-        if workload_result.ttft_ms:
-            ttfts = np.array(workload_result.ttft_ms)
-            metrics.ttft_p50_ms = float(np.percentile(ttfts, 50))
-            metrics.ttft_p95_ms = float(np.percentile(ttfts, 95))
-
-        # Calculate throughput from workload if not available from Prometheus
-        if metrics.throughput_tps is None and workload_result.tokens_generated:
-            total_tokens = sum(workload_result.tokens_generated)
-            # Estimate duration from latencies (rough approximation)
-            if workload_result.latencies_ms:
-                max_latency_s = max(workload_result.latencies_ms) / 1000
-                estimated_duration = max_latency_s
-                if estimated_duration > 0:
-                    metrics.throughput_tps = float(total_tokens / estimated_duration)
-
-        return metrics
-
     async def run_sweep(
         self,
         sweep_config: SweepConfig,
@@ -227,18 +155,7 @@ class BenchmarkRunner:
         random_samples: int | None = None,
         on_progress: Callable | None = None,
     ) -> list[BenchmarkResult]:
-        """Run a parameter sweep over configurations.
-
-        Args:
-            sweep_config: Sweep configuration with parameter grid.
-            results_dir: Directory to save results.
-            resume: If True, skip configs that already have results.
-            random_samples: If set, randomly sample N configs instead of full grid.
-            on_progress: Optional callback(current, total, result) called after each config.
-
-        Returns:
-            List of BenchmarkResults from completed configs.
-        """
+        """Run a parameter sweep over server configurations."""
         logger.info(
             "sweep_started",
             model=sweep_config.model,
@@ -246,12 +163,10 @@ class BenchmarkRunner:
             parameters=sweep_config.parameters,
         )
 
-        # Create parameter sweep
         sweep = ParameterSweep(
             param_grid=sweep_config.parameters, workload=sweep_config.workload
         )
 
-        # Generate configs (grid or random)
         if random_samples is not None:
             configs = sweep.random_sample(random_samples)
             logger.info("random_sampling", samples=len(configs), requested=random_samples)
@@ -273,7 +188,6 @@ class BenchmarkRunner:
                 params=param_config,
             )
 
-            # Skip if already completed (resume mode)
             if resume and sweep.is_completed(param_config, Path(results_dir)):
                 logger.info("config_skipped", hash=config_hash, reason="already_completed")
                 skipped += 1
@@ -281,7 +195,6 @@ class BenchmarkRunner:
                     on_progress(idx, len(configs), None)
                 continue
 
-            # Build BenchmarkConfig from sweep config + params
             try:
                 server_config = ServerConfig(**param_config)
                 benchmark_config = BenchmarkConfig(
@@ -292,10 +205,8 @@ class BenchmarkRunner:
                     warmup_duration=sweep_config.warmup_duration,
                 )
 
-                # Run benchmark
                 result = await self.run(benchmark_config)
 
-                # Save result
                 store = ResultStore(results_dir)
                 output_path = store.save(result)
                 logger.info("config_completed", hash=config_hash, output=str(output_path))
@@ -303,7 +214,6 @@ class BenchmarkRunner:
                 results.append(result)
                 completed += 1
 
-                # Call progress callback
                 if on_progress:
                     on_progress(idx, len(configs), result)
 
@@ -314,7 +224,6 @@ class BenchmarkRunner:
                     params=param_config,
                     error=str(e),
                 )
-                # Continue to next config despite error
                 if on_progress:
                     on_progress(idx, len(configs), None)
                 continue
@@ -328,3 +237,27 @@ class BenchmarkRunner:
         )
 
         return results
+
+    @staticmethod
+    def _average_server_metrics(snapshots: list[dict[str, float]]) -> dict[str, float] | None:
+        """Average Prometheus metric snapshots into a single dict."""
+        if not snapshots:
+            return None
+
+        accum: dict[str, list[float]] = {}
+        for snap in snapshots:
+            for key, val in snap.items():
+                accum.setdefault(key, []).append(val)
+
+        return {key: float(np.mean(vals)) for key, vals in accum.items()}
+
+    @staticmethod
+    def _save_guidellm_report(report: GenerativeBenchmarksReport, output_dir: str) -> None:
+        """Persist the raw GuideLLM report as JSON for later analysis."""
+        try:
+            out_path = Path(output_dir) / "guidellm_report.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(report.model_dump_json(indent=2))
+            logger.info("guidellm_report_saved", path=str(out_path))
+        except Exception as e:
+            logger.warning("guidellm_report_save_failed", error=str(e))

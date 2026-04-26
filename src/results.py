@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
 from src.config import ServerConfig
+
+logger = logging.getLogger(__name__)
 
 
 class BenchmarkMetrics(BaseModel):
@@ -23,6 +27,15 @@ class BenchmarkMetrics(BaseModel):
         ttft_p95_ms: 95th percentile time-to-first-token in milliseconds.
         gpu_cache_usage_avg: Average GPU cache usage percentage.
         gpu_memory_peak_gb: Peak GPU memory usage in GB.
+        itl_p50_ms: Inter-token latency 50th percentile in milliseconds.
+        itl_p95_ms: Inter-token latency 95th percentile in milliseconds.
+        itl_p99_ms: Inter-token latency 99th percentile in milliseconds.
+        ttft_p99_ms: Time-to-first-token 99th percentile in milliseconds.
+        latency_mean_ms: Mean request latency in milliseconds.
+        output_tps: Output tokens per second (distinct from total throughput).
+        request_concurrency: Mean request concurrency during benchmark.
+        total_requests: Total completed requests.
+        total_errors: Total errored requests.
     """
 
     throughput_tps: float | None = None
@@ -33,6 +46,128 @@ class BenchmarkMetrics(BaseModel):
     ttft_p95_ms: float | None = None
     gpu_cache_usage_avg: float | None = None
     gpu_memory_peak_gb: float | None = None
+
+    # GuideLLM-era metrics
+    itl_p50_ms: float | None = None
+    itl_p95_ms: float | None = None
+    itl_p99_ms: float | None = None
+    ttft_p99_ms: float | None = None
+    latency_mean_ms: float | None = None
+    output_tps: float | None = None
+    request_concurrency: float | None = None
+    total_requests: int | None = None
+    total_errors: int | None = None
+
+    @classmethod
+    def from_guidellm_metrics(
+        cls,
+        metrics: Any,
+        server_metrics: dict[str, float] | None = None,
+    ) -> BenchmarkMetrics:
+        """Create BenchmarkMetrics from a GuideLLM GenerativeMetrics object.
+
+        Args:
+            metrics: A GuideLLM GenerativeMetrics object with nested stat accessors.
+            server_metrics: Optional Prometheus server-side metrics dict.
+
+        Returns:
+            Populated BenchmarkMetrics instance.
+        """
+
+        def _safe_get(chain: str, obj: Any) -> float | None:
+            """Walk a dot-separated attribute chain, returning None on failure."""
+            current = obj
+            for attr in chain.split("."):
+                try:
+                    current = getattr(current, attr)
+                except (AttributeError, TypeError):
+                    return None
+            try:
+                return float(current)
+            except (TypeError, ValueError):
+                return None
+
+        def _safe_int(chain: str, obj: Any) -> int | None:
+            val = _safe_get(chain, obj)
+            return int(val) if val is not None else None
+
+        # --- TTFT ---
+        ttft_p50 = _safe_get(
+            "time_to_first_token_ms.successful.percentiles.p50", metrics
+        )
+        ttft_p95 = _safe_get(
+            "time_to_first_token_ms.successful.percentiles.p95", metrics
+        )
+        ttft_p99 = _safe_get(
+            "time_to_first_token_ms.successful.percentiles.p99", metrics
+        )
+
+        # --- ITL ---
+        itl_p50 = _safe_get(
+            "inter_token_latency_ms.successful.percentiles.p50", metrics
+        )
+        itl_p95 = _safe_get(
+            "inter_token_latency_ms.successful.percentiles.p95", metrics
+        )
+        itl_p99 = _safe_get(
+            "inter_token_latency_ms.successful.percentiles.p99", metrics
+        )
+
+        # --- Request latency (GuideLLM reports in seconds, we store in ms) ---
+        _lat_p50 = _safe_get(
+            "request_latency.successful.percentiles.p50", metrics
+        )
+        _lat_p95 = _safe_get(
+            "request_latency.successful.percentiles.p95", metrics
+        )
+        _lat_p99 = _safe_get(
+            "request_latency.successful.percentiles.p99", metrics
+        )
+        _lat_mean = _safe_get("request_latency.successful.mean", metrics)
+        lat_p50 = _lat_p50 * 1000 if _lat_p50 is not None else None
+        lat_p95 = _lat_p95 * 1000 if _lat_p95 is not None else None
+        lat_p99 = _lat_p99 * 1000 if _lat_p99 is not None else None
+        lat_mean = _lat_mean * 1000 if _lat_mean is not None else None
+
+        # --- Throughput & concurrency ---
+        output_tps = _safe_get(
+            "output_tokens_per_second.successful.mean", metrics
+        )
+        concurrency = _safe_get(
+            "request_concurrency.successful.mean", metrics
+        )
+
+        # --- Counts ---
+        total_requests = _safe_int(
+            "request_latency.successful.count", metrics
+        )
+        total_errors = _safe_int("request_latency.errored.count", metrics)
+
+        # --- Server-side (Prometheus) ---
+        gpu_cache: float | None = None
+        if server_metrics:
+            raw = server_metrics.get("vllm:gpu_cache_usage_perc")
+            if raw is not None:
+                gpu_cache = raw * 100.0
+
+        return cls(
+            throughput_tps=output_tps,
+            latency_p50_ms=lat_p50,
+            latency_p95_ms=lat_p95,
+            latency_p99_ms=lat_p99,
+            ttft_p50_ms=ttft_p50,
+            ttft_p95_ms=ttft_p95,
+            ttft_p99_ms=ttft_p99,
+            gpu_cache_usage_avg=gpu_cache,
+            itl_p50_ms=itl_p50,
+            itl_p95_ms=itl_p95,
+            itl_p99_ms=itl_p99,
+            latency_mean_ms=lat_mean,
+            output_tps=output_tps,
+            request_concurrency=concurrency,
+            total_requests=total_requests,
+            total_errors=total_errors,
+        )
 
 
 class BenchmarkResult(BaseModel):

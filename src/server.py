@@ -43,9 +43,7 @@ class VLLMServer:
         cmd = self._build_command()
         logger.debug("vllm_command", cmd=" ".join(cmd))
 
-        # Set CUDA_VISIBLE_DEVICES
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
 
         # Start process
         self.process = subprocess.Popen(
@@ -90,13 +88,14 @@ class VLLMServer:
         logger.info("vllm_server_stopped", model=self.model, port=self.port)
 
     async def wait_for_health(self, timeout: int = 120) -> None:
-        """Poll /health endpoint with exponential backoff.
+        """Poll /health endpoint with exponential backoff, then verify model.
 
         Args:
             timeout: Maximum time to wait in seconds.
 
         Raises:
             TimeoutError: If server doesn't become healthy within timeout.
+            RuntimeError: If a stale server on the port is serving a different model.
         """
         start_time = asyncio.get_event_loop().time()
         backoff = 2.0
@@ -108,6 +107,7 @@ class VLLMServer:
                     response = await client.get(f"{self.base_url}/health", timeout=5.0)
                     if response.status_code == 200:
                         logger.info("vllm_health_check_passed")
+                        await self._verify_model(client)
                         return
                 except (httpx.RequestError, httpx.HTTPStatusError):
                     pass
@@ -117,6 +117,23 @@ class VLLMServer:
                 backoff = min(backoff * 1.5, max_backoff)
 
         raise TimeoutError(f"vLLM server failed to become healthy within {timeout}s")
+
+    async def _verify_model(self, client: httpx.AsyncClient) -> None:
+        """Verify the server is serving the expected model via /v1/models."""
+        try:
+            response = await client.get(f"{self.base_url}/v1/models", timeout=5.0)
+            response.raise_for_status()
+            data = response.json()
+            served_models = [m["id"] for m in data.get("data", [])]
+            if self.model not in served_models:
+                raise RuntimeError(
+                    f"Port {self.port} is occupied by a server serving {served_models}, "
+                    f"not the expected model '{self.model}'. "
+                    f"Kill the stale process or use a different port."
+                )
+            logger.info("model_verified", model=self.model)
+        except httpx.HTTPError as e:
+            logger.warning("model_verification_failed", error=str(e))
 
     async def _send_warmup_request(self) -> None:
         """Send warmup request to verify server is ready."""

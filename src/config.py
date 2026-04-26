@@ -60,3 +60,9 @@ class BenchmarkConfig(BaseModel):
     duration: int = 300
     warmup_duration: int = 60
     port: int = 8000
+    profile: str | None = None
+    data: str | None = None
+    detect_saturation: bool = True
+    rate: list[float] | None = None
+    output_formats: list[str] = ["json"]
+    guidellm_output_dir: str | None = None
