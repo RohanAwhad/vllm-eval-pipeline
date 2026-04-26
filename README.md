@@ -1,6 +1,6 @@
 # vLLM Benchmark Pipeline
 
-Automated evaluation pipeline that benchmarks vLLM serving configurations across multiple workload profiles. Hosts vLLM servers, runs workloads, collects Prometheus metrics, and identifies optimal serving parameters.
+Automated evaluation pipeline that benchmarks vLLM serving configurations across multiple workload profiles. Uses GuideLLM as the load generator. Hosts vLLM servers, runs workloads, collects Prometheus metrics, and identifies optimal serving parameters.
 
 ## Quick Start
 
@@ -8,15 +8,16 @@ Automated evaluation pipeline that benchmarks vLLM serving configurations across
 uv sync
 
 # Single benchmark
-CUDA_VISIBLE_DEVICES=4,5,6,7 uv run python -m src.cli run \
+uv run python -m src.cli run \
   --model Qwen/Qwen2.5-0.5B \
   --workload throughput \
+  --port 8002 \
   --duration 60 \
   --warmup-duration 15 \
   --output-dir results
 
 # Parameter sweep
-CUDA_VISIBLE_DEVICES=4,5,6,7 uv run python -m src.cli sweep \
+uv run python -m src.cli sweep \
   --config configs/throughput_sweep.yaml \
   --output-dir results
 
@@ -35,9 +36,9 @@ uv run python -m src.cli dashboard --output dashboards/vllm_benchmark.json
 Each benchmark run:
 
 1. **Starts a fresh vLLM server** with the specified config (`src/server.py`)
-2. **Waits for health check** (polls `/health` for up to 120s)
+2. **Waits for health check** (polls `/health` for up to 300s, verifies the correct model is loaded via `/v1/models`)
 3. **Runs warmup** phase (synthetic requests to fill caches)
-4. **Executes workload** for the measurement duration
+4. **GuideLLM drives load generation** for the measurement duration
 5. **Scrapes Prometheus metrics** from vLLM's `/metrics` endpoint
 6. **Kills the server** and saves results as structured JSON
 
@@ -45,17 +46,23 @@ For sweeps, this cycle repeats for every parameter combination in the grid.
 
 ## Workload Profiles
 
-| Profile | Concurrency | What It Measures |
-|---------|-------------|-----------------|
-| `throughput` | 64 | Max tokens/sec under sustained load |
-| `latency` | 1 | P50/P95/P99 TTFT and end-to-end latency |
-| `mixed` | 10 req/s | Realistic traffic with varying prompt lengths |
-| `long-context` | 2 | 8K-32K token prompts, KV cache behavior |
+| Profile | GuideLLM Profile | What It Measures |
+|---------|-----------------|-----------------|
+| `throughput` | `throughput` (64 concurrent streams) | Max tokens/sec under sustained load |
+| `latency` | `synchronous` (1 request at a time) | P50/P95/P99 TTFT and end-to-end latency |
+| `mixed` | `poisson` (10 req/s arrival rate) | Realistic traffic with varying prompt lengths |
+| `long-context` | `synchronous` with 2K-token prompts | Long prompt behavior, KV cache pressure |
+| `sweep` | auto | Auto-discovers server operating range (~10 rate points) |
 
 ```bash
-# Override default concurrency
-uv run python -m src.cli run --model ... --workload throughput --concurrency 128
-uv run python -m src.cli run --model ... --workload mixed --request-rate 20
+# Override GuideLLM profile
+uv run python -m src.cli run --model ... --workload throughput --profile poisson
+# Custom data config
+uv run python -m src.cli run --model ... --workload throughput --data 'prompt_tokens=256,output_tokens=128'
+# Custom rate
+uv run python -m src.cli run --model ... --workload mixed --rate 20
+# Disable oversaturation detection
+uv run python -m src.cli run --model ... --workload throughput --no-detect-saturation
 ```
 
 ## Sweep Configuration
@@ -97,6 +104,12 @@ uv run python -m src.cli sweep --config configs/throughput_sweep.yaml --resume
 | CUDA graphs | `--enforce-eager` | flag | false |
 | Chunked prefill | `--enable-chunked-prefill` | flag | false |
 | Server port | `--port` | any int | 8000 |
+| GuideLLM profile | `--profile` | Override GuideLLM profile | per workload |
+| Data config | `--data` | e.g. `prompt_tokens=256,output_tokens=128` | per workload |
+| Saturation detection | `--detect-saturation/--no-detect-saturation` | flag | on |
+| Rate | `--rate` | Rate values for GuideLLM profile | per workload |
+| Output formats | `--output-formats` | json, csv, html | json |
+| GuideLLM output dir | `--guidellm-output-dir` | directory path | none |
 
 ## Analyzing Results
 
@@ -135,14 +148,23 @@ Results are saved as JSON under `results/<date>/<workload>/<run_id>.json`:
   },
   "workload": "throughput",
   "metrics": {
-    "throughput_tps": 85657.52,
-    "latency_p50_ms": 411.97,
-    "latency_p95_ms": 580.22,
-    "latency_p99_ms": 589.42,
-    "ttft_p50_ms": 4.18,
-    "ttft_p95_ms": 5.87,
+    "throughput_tps": 20904.62,
+    "latency_p50_ms": 297.98,
+    "latency_p95_ms": 313.20,
+    "latency_p99_ms": 325.55,
+    "ttft_p50_ms": 85.37,
+    "ttft_p95_ms": 94.73,
+    "ttft_p99_ms": 100.08,
+    "itl_p50_ms": 2.14,
+    "itl_p95_ms": 2.46,
+    "itl_p99_ms": 2.57,
     "gpu_cache_usage_avg": null,
-    "gpu_memory_peak_gb": null
+    "gpu_memory_peak_gb": null,
+    "latency_mean_ms": 300.12,
+    "output_tps": 20904.62,
+    "request_concurrency": 62.6,
+    "total_requests": 4218,
+    "total_errors": 3
   },
   "duration_seconds": 65.24
 }
@@ -168,9 +190,9 @@ Import into Grafana: Dashboards > Import > Upload JSON.
 ```
 src/
   cli.py          -- Typer CLI (run, sweep, analyze, dashboard)
-  benchmark.py    -- BenchmarkRunner orchestrator
+  benchmark.py    -- BenchmarkRunner orchestrator (GuideLLM + Prometheus)
   server.py       -- vLLM server lifecycle (async context manager)
-  workloads.py    -- 4 workload profiles (Protocol-based)
+  workloads.py    -- GuideLLM workload profile registry (maps names to GuideLLM profiles)
   metrics.py      -- Prometheus /metrics scraper
   results.py      -- Pydantic result models + ResultStore
   config.py       -- ServerConfig + BenchmarkConfig models
@@ -179,7 +201,7 @@ src/
   logging.py      -- structlog configuration
 configs/          -- YAML sweep configurations
 dashboards/       -- Grafana dashboard generator
-tests/            -- 119 tests (pytest)
+tests/            -- 107 tests (pytest)
 results/          -- Benchmark output (gitignored)
 ```
 
