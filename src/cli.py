@@ -275,7 +275,7 @@ def sweep(
             progress.update(task, completed=current)
 
         try:
-            results = asyncio.run(
+            results, failures = asyncio.run(
                 runner.run_sweep(
                     sweep_config=sweep_config,
                     results_dir=output_dir,
@@ -288,13 +288,12 @@ def sweep(
             console.print(f"\n[bold red]Sweep failed:[/bold red] {e}")
             raise typer.Exit(1)
 
-    # Display summary
     console.print("\n[bold blue]Sweep Summary[/bold blue]")
     summary_table = Table(show_header=False)
     summary_table.add_row("Total Configs", str(len(configs)))
     summary_table.add_row("Completed", str(len(results)))
-    summary_table.add_row("Skipped", str(len(configs) - len(results) - failed_configs))
-    summary_table.add_row("Failed", str(failed_configs))
+    summary_table.add_row("Skipped", str(len(configs) - len(results) - len(failures)))
+    summary_table.add_row("Failed", str(len(failures)))
     console.print(summary_table)
 
     console.print(f"\n[bold green]✓[/bold green] Sweep complete. Results saved to: {output_dir}")
@@ -482,6 +481,135 @@ def dashboard(
     console.print("[dim]2. Navigate to Dashboards → Import[/dim]")
     console.print("[dim]3. Upload the JSON file[/dim]")
     console.print("[dim]4. Select your Prometheus datasource[/dim]")
+
+
+@app.command()
+def recommend(
+    results_dir: Path = typer.Option(..., help="Directory containing benchmark results"),
+    workload: str | None = typer.Option(None, help="Filter by workload type"),
+    goal: str = typer.Option(
+        "maximize throughput",
+        help="Natural language goal for Claude (e.g. 'maximize throughput while keeping p95 latency under 250ms')",
+    ),
+    objective: str = typer.Option(
+        "max_throughput",
+        help="Deterministic objective for ranking (max_throughput | min_latency | balanced)",
+    ),
+    top_n: int = typer.Option(20, help="Number of top results to include in context"),
+    constraint: list[str] | None = typer.Option(None, help="Constraints (e.g. 'latency_p95_ms<=250')"),
+    budget: int = typer.Option(10, help="Number of experiments for next sweep"),
+    focus_param: str | None = typer.Option(None, help="Parameter to focus exploration on"),
+    include_failures: bool = typer.Option(False, help="Include failed configs in context"),
+    report_out: Path | None = typer.Option(None, help="Path to save markdown report"),
+    next_sweep_out: Path | None = typer.Option(None, help="Path to save generated sweep YAML"),
+    claude_model: str = typer.Option("opus-4-6", help="Claude model to use"),
+    claude_timeout: int = typer.Option(120, help="Timeout in seconds for Claude invocation"),
+    dry_run_prompt: bool = typer.Option(False, help="Print the prompt without invoking Claude"),
+    json_logs: bool = typer.Option(False, help="JSON logging format"),
+) -> None:
+    """Get AI-powered recommendations for next benchmark configurations."""
+    from src.recommend import (
+        build_markdown_report,
+        build_next_sweep_yaml,
+        run_recommendation,
+    )
+
+    configure_logging(json_output=json_logs)
+
+    constraints = list(constraint) if constraint else []
+    if goal and goal != "maximize throughput":
+        constraints.insert(0, f"goal: {goal}")
+    if focus_param:
+        constraints.append(f"focus_param: {focus_param}")
+
+    console.print("\n[bold blue]Benchmark Recommendation Pipeline[/bold blue]")
+    info_table = Table(show_header=False)
+    info_table.add_row("Results Dir", str(results_dir))
+    if workload:
+        info_table.add_row("Workload", workload)
+    info_table.add_row("Objective", objective)
+    info_table.add_row("Top N", str(top_n))
+    info_table.add_row("Budget", str(budget))
+    if constraints:
+        info_table.add_row("Constraints", ", ".join(constraints))
+    info_table.add_row("Claude Model", claude_model)
+    console.print(info_table)
+    console.print()
+
+    console.print("[cyan]Loading results and building analysis context...[/cyan]")
+
+    report, ctx, prompt = run_recommendation(
+        results_dir,
+        workload=workload,
+        objective=objective,
+        constraints=constraints,
+        budget=budget,
+        top_n=top_n,
+        include_failures=include_failures,
+        model=claude_model,
+        timeout=claude_timeout,
+        dry_run_prompt=dry_run_prompt,
+    )
+
+    console.print(f"[green]Analyzed {ctx.total_runs} benchmark results[/green]")
+
+    if dry_run_prompt:
+        console.print("\n[bold blue]Assembled Prompt (dry run)[/bold blue]\n")
+        console.print(prompt)
+        return
+
+    if report is None:
+        console.print("[bold red]No report generated[/bold red]")
+        raise typer.Exit(1)
+
+    # Console summary
+    console.print(f"\n[bold blue]Recommendation Summary[/bold blue]")
+    console.print(f"\n[bold]{report.executive_summary}[/bold]\n")
+    console.print(f"Confidence: {report.confidence}")
+    console.print(f"Best configs: {len(report.best_configs)}")
+    console.print(f"Anomalies: {len(report.anomalies)}")
+    console.print(f"Next experiments: {len(report.recommended_next_experiments)}")
+    console.print(f"Open questions: {len(report.open_questions)}")
+
+    if report.best_configs:
+        console.print(f"\n[bold blue]Top Recommended Configurations[/bold blue]\n")
+        cfg_table = Table(show_header=True)
+        cfg_table.add_column("#", style="cyan", justify="right")
+        cfg_table.add_column("TP Size", justify="right")
+        cfg_table.add_column("Max Seqs", justify="right")
+        cfg_table.add_column("GPU Mem", justify="right")
+        cfg_table.add_column("Confidence")
+        cfg_table.add_column("Why")
+
+        for i, cfg in enumerate(report.best_configs, 1):
+            cfg_table.add_row(
+                str(i),
+                str(cfg.config.get("tensor_parallel_size", "?")),
+                str(cfg.config.get("max_num_seqs", "?")),
+                str(cfg.config.get("gpu_memory_utilization", "?")),
+                cfg.confidence,
+                cfg.why[:60] + "..." if len(cfg.why) > 60 else cfg.why,
+            )
+        console.print(cfg_table)
+
+    # Save markdown report
+    if report_out:
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        md = build_markdown_report(report, ctx)
+        report_out.write_text(md)
+        console.print(f"\n[bold green]✓[/bold green] Report saved to: {report_out}")
+
+    # Save next sweep YAML
+    if next_sweep_out and report.next_sweep:
+        import yaml
+
+        next_sweep_out.parent.mkdir(parents=True, exist_ok=True)
+        sweep_yaml = build_next_sweep_yaml(report, ctx)
+        if sweep_yaml:
+            next_sweep_out.write_text(yaml.dump(sweep_yaml, default_flow_style=False))
+            console.print(f"[bold green]✓[/bold green] Next sweep saved to: {next_sweep_out}")
+    elif next_sweep_out and report.next_sweep is None:
+        console.print("[yellow]Claude did not recommend a next sweep[/yellow]")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from guidellm.benchmark import (
 from src.config import BenchmarkConfig, ServerConfig
 from src.logging import get_logger
 from src.metrics import MetricsCollector
-from src.results import BenchmarkMetrics, BenchmarkResult, ResultStore
+from src.results import BenchmarkMetrics, BenchmarkResult, ResultStore, SweepFailure
 from src.server import VLLMServer
 from src.sweep import ParameterSweep, SweepConfig
 from src.workloads import WorkloadConfig, get_workload_config
@@ -154,7 +154,7 @@ class BenchmarkRunner:
         resume: bool = True,
         random_samples: int | None = None,
         on_progress: Callable | None = None,
-    ) -> list[BenchmarkResult]:
+    ) -> tuple[list[BenchmarkResult], list[SweepFailure]]:
         """Run a parameter sweep over server configurations."""
         logger.info(
             "sweep_started",
@@ -175,6 +175,7 @@ class BenchmarkRunner:
             logger.info("grid_search", total_configs=len(configs))
 
         results: list[BenchmarkResult] = []
+        failures: list[SweepFailure] = []
         completed = 0
         skipped = 0
 
@@ -224,6 +225,11 @@ class BenchmarkRunner:
                     params=param_config,
                     error=str(e),
                 )
+                failures.append(SweepFailure(
+                    config_hash=config_hash,
+                    config=param_config,
+                    error=str(e),
+                ))
                 if on_progress:
                     on_progress(idx, len(configs), None)
                 continue
@@ -233,10 +239,22 @@ class BenchmarkRunner:
             total_configs=len(configs),
             completed=completed,
             skipped=skipped,
-            failed=len(configs) - completed - skipped,
+            failed=len(failures),
         )
 
-        return results
+        # Persist failures manifest
+        if failures:
+            failures_dir = Path(results_dir)
+            failures_dir.mkdir(parents=True, exist_ok=True)
+            failures_path = failures_dir / "sweep_failures.json"
+            import json as _json
+            existing: list[dict] = []
+            if failures_path.exists():
+                existing = _json.loads(failures_path.read_text())
+            existing.extend([f.model_dump(mode="json") for f in failures])
+            failures_path.write_text(_json.dumps(existing, indent=2, default=str))
+
+        return results, failures
 
     @staticmethod
     def _average_server_metrics(snapshots: list[dict[str, float]]) -> dict[str, float] | None:

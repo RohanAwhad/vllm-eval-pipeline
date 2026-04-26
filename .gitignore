@@ -42,6 +42,10 @@ htmlcov/
 # Results
 results/
 
+# Generated analysis/reports
+analysis/
+configs/generated/
+
 # Logs
 *.log
 

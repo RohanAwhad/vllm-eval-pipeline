@@ -46,6 +46,12 @@ class BenchmarkMetrics(BaseModel):
     ttft_p95_ms: float | None = None
     gpu_cache_usage_avg: float | None = None
     gpu_memory_peak_gb: float | None = None
+    request_count: int | None = None
+    errors: int | None = None
+    error_rate: float | None = None
+    tokens_generated_total: int | None = None
+    latency_sample_count: int | None = None
+    metrics_scrape_count: int | None = None
 
     # GuideLLM-era metrics
     itl_p50_ms: float | None = None
@@ -190,6 +196,13 @@ class BenchmarkResult(BaseModel):
     workload: str
     metrics: BenchmarkMetrics
     duration_seconds: float
+
+
+class SweepFailure(BaseModel):
+    config_hash: str
+    config: dict
+    error: str
+    timestamp: datetime = Field(default_factory=datetime.now)
 
 
 class ResultStore:
