@@ -1,6 +1,7 @@
 """vLLM server lifecycle management."""
 from __future__ import annotations
 
+import atexit
 import asyncio
 import os
 import signal
@@ -13,6 +14,21 @@ from src.config import ServerConfig
 from src.logging import get_logger
 
 logger = get_logger(__name__)
+
+_active_processes: list[subprocess.Popen] = []
+
+
+def _cleanup_all() -> None:
+    for proc in _active_processes:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    _active_processes.clear()
+
+
+atexit.register(_cleanup_all)
 
 
 class VLLMServer:
@@ -45,16 +61,16 @@ class VLLMServer:
 
         env = os.environ.copy()
 
-        # Start process
         self.process = subprocess.Popen(
             cmd,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
+        _active_processes.append(self.process)
 
-        # Wait for health check
-        await self.wait_for_health(timeout=120)
+        await self.wait_for_health(timeout=300)
 
         # Send warmup request
         await self._send_warmup_request()
@@ -68,24 +84,46 @@ class VLLMServer:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        """Shutdown vLLM server gracefully."""
+        """Shutdown vLLM server and all child processes."""
         if self.process is None:
             return
 
         logger.info("stopping_vllm_server", model=self.model, port=self.port)
+        self._force_kill()
+        logger.info("vllm_server_stopped", model=self.model, port=self.port)
 
-        # Send SIGTERM
-        self.process.send_signal(signal.SIGTERM)
+    def _force_kill(self) -> None:
+        """Kill the server process group, ensuring no orphaned children."""
+        if self.process is None:
+            return
 
-        # Wait up to 10 seconds for graceful shutdown
+        pgid = None
         try:
+            pgid = os.getpgid(self.process.pid)
+        except OSError:
+            pass
+
+        try:
+            if pgid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                self.process.send_signal(signal.SIGTERM)
             self.process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             logger.warning("vllm_server_timeout", action="sending_sigkill")
-            self.process.kill()
-            self.process.wait()
+            try:
+                if pgid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    self.process.kill()
+                self.process.wait(timeout=5)
+            except Exception:
+                pass
+        except OSError:
+            pass
 
-        logger.info("vllm_server_stopped", model=self.model, port=self.port)
+        if self.process in _active_processes:
+            _active_processes.remove(self.process)
 
     async def wait_for_health(self, timeout: int = 120) -> None:
         """Poll /health endpoint with exponential backoff, then verify model.
